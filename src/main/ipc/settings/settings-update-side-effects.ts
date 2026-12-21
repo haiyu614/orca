@@ -10,8 +10,10 @@ import {
   SETTINGS_CHANGED_WHITELIST,
   type SettingsChangedKey
 } from '../../../shared/telemetry/schemas/telemetry-property-schemas'
+import { readAgentHookAdmissionPhase } from '../../../shared/agent-hook-listener/configuration/agent-hook-consent'
 import { isAgentStatusHooksEnabledForAgent } from '../../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
 import { pendingAgentHookBirthProof } from '../../agent-hooks/installation/agent-hook-birth-proof'
+import { cancelPendingModeSwitchHookInstallsForSettings } from '../../agent-hooks/installation/settings-mode-switch-hook-install'
 import { applyElectronProxySettings } from '../../network/proxy-settings'
 import { applyBrowserSessionProxies } from '../../browser/sessions/proxy/browser-session-proxy'
 import { applyProxyToElectronUpdaterSession } from '../../updater/lifecycle/electron-updater-proxy-session'
@@ -125,7 +127,8 @@ export async function applySettingsUpdateSideEffects(args: {
     await birthProof
   }
   const latestSettings = birthProof ? store.getSettings() : result
-  if (!birthProof || agentViewRelevant) {
+  const isV3Profile = readAgentHookAdmissionPhase(latestSettings) !== null
+  if (agentViewRelevant || (!birthProof && !isV3Profile)) {
     const { getClaudeAgentViewService } = await import('../../claude/agent-view/agent-view-service')
     await getClaudeAgentViewService().reconcile(latestSettings)
   }
@@ -137,6 +140,7 @@ export async function applySettingsUpdateSideEffects(args: {
         (hermesRepairCurrent(before, result, latestSettings) &&
           claimHeldHermesRepair(birthProof, store))))
   if ((hookSettingChanged || hermesOnly) && hookDirectionCurrent) {
+    await cancelPendingModeSwitchHookInstallsForSettings(latestSettings, hookSettingChanged)
     try {
       const [{ applyAgentStatusHooksEnabled }, { recordManagedHookInstallFailure }] =
         await Promise.all([

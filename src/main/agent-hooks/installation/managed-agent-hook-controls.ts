@@ -19,6 +19,7 @@ import {
   isAgentStatusHooksEnabledForAgent
 } from '../../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
 import { probeClaudeCliVersion } from '../../claude/cli-capabilities/claude-hook-event-versions'
+import { ensureV3LoginShellAgentHomesAdopted } from './agent-home-login-shell'
 import { detectLocalManagedAgentCliPresence } from './local-agent-cli-presence'
 import {
   MANAGED_AGENT_HOOK_ASYNC_REMOVERS,
@@ -65,46 +66,38 @@ type RemoveOptions = {
 export type StartupManagedHookAction = 'install' | 'skip'
 
 // Settings are per profile but hooks are user-global; startup removal would break other instances.
-export function resolveStartupManagedHookAction(
+export const resolveStartupManagedHookAction = (
   settings: ManagedHookSettings
-): StartupManagedHookAction {
-  return isAgentStatusHooksEnabled(settings) ? 'install' : 'skip'
-}
+): StartupManagedHookAction => (isAgentStatusHooksEnabled(settings) ? 'install' : 'skip')
 
-export function shouldContinueManagedHookStartup(
+export const shouldContinueManagedHookStartup = (
   isQuitting: boolean,
   settings: ManagedHookSettings,
   agent: AgentHookTarget
-): boolean {
-  return !isQuitting && isAgentStatusHooksEnabledForAgent(settings, agent)
-}
+): boolean => !isQuitting && isAgentStatusHooksEnabledForAgent(settings, agent)
 
-function errorStatus(agent: AgentHookTarget, error: unknown): AgentHookInstallStatus {
-  return {
-    agent,
-    state: 'error',
-    configPath: '',
-    managedHooksPresent: false,
-    detail: error instanceof Error ? error.message : String(error)
-  }
-}
+const errorStatus = (agent: AgentHookTarget, error: unknown): AgentHookInstallStatus => ({
+  agent,
+  state: 'error',
+  configPath: '',
+  managedHooksPresent: false,
+  detail: error instanceof Error ? error.message : String(error)
+})
 
-function skippedStatus(
+const skippedStatus = (
   agent: AgentHookTarget,
   skipReason: NonNullable<AgentHookInstallStatus['skipReason']>,
   detail: string
-): AgentHookInstallStatus {
-  return {
-    agent,
-    state: 'skipped',
-    configPath: '',
-    managedHooksPresent: false,
-    detail,
-    skipReason
-  }
-}
+): AgentHookInstallStatus => ({
+  agent,
+  state: 'skipped',
+  configPath: '',
+  managedHooksPresent: false,
+  detail,
+  skipReason
+})
 
-function selectedInstallers(options: InstallOptions): readonly ManagedAgentHookInstaller[] {
+const selectedInstallers = (options: InstallOptions): readonly ManagedAgentHookInstaller[] => {
   if (!options.agents) {
     return MANAGED_AGENT_HOOK_INSTALLERS
   }
@@ -142,10 +135,14 @@ export async function refreshManagedAgentHookScripts(
     return
   }
   const allowed = options.agents ? new Set(options.agents) : null
-  for (const [agent, refresh] of MANAGED_AGENT_HOOK_SCRIPT_REFRESHERS) {
-    if ((allowed && !allowed.has(agent)) || !isAgentHookWriteAllowed(settings, agent)) {
-      continue
-    }
+  const selected = MANAGED_AGENT_HOOK_SCRIPT_REFRESHERS.filter(
+    ([agent]) => (!allowed || allowed.has(agent)) && isAgentHookWriteAllowed(settings, agent)
+  )
+  await ensureV3LoginShellAgentHomesAdopted(
+    settings,
+    selected.map(([agent]) => agent)
+  )
+  for (const [agent, refresh] of selected) {
     try {
       await refresh(options)
     } catch (error) {

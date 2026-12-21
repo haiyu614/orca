@@ -5,6 +5,7 @@ import type { Store } from '../persistence/loading-store/store'
 import type { OnboardingState } from '../../shared/onboarding/onboarding-state-types'
 import type { ChatUiLaunchTipVariant } from '../../shared/feature-education/chat-ui-launch-tip-audience'
 import { isChatUiLaunchTipDeferredForConsent } from '../telemetry/chat-ui-launch-tip-cohort'
+import { advanceAgentHookAdmissionIfMilestoneReached } from '../agent-hooks/installation/agent-hook-birth-proof'
 
 export function registerOnboardingHandlers(store: Store, ipc: IpcHandleRegistrar = ipcMain): void {
   if (ipc === ipcMain) {
@@ -16,7 +17,9 @@ export function registerOnboardingHandlers(store: Store, ipc: IpcHandleRegistrar
   ipc.handle('onboarding:get', (): OnboardingState => store.getOnboarding())
   // Sanitize untyped IPC keys and values before persisting onboarding state.
   ipc.handle('onboarding:update', (_event, updates: unknown): OnboardingState => {
-    return store.updateOnboarding(sanitizeOnboardingUpdate(updates))
+    const next = store.updateOnboarding(sanitizeOnboardingUpdate(updates))
+    void advanceAgentHookAdmissionIfMilestoneReached(store, next)
+    return next
   })
   // 'none' skips the tip this launch without marking it seen, so it returns once consent resolves.
   ipc.handle('onboarding:getChatUiLaunchTipVariant', (): ChatUiLaunchTipVariant =>

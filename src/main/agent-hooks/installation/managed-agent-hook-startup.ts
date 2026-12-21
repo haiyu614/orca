@@ -6,10 +6,16 @@ import {
   isAgentStatusHooksEnabled,
   isAgentStatusHooksEnabledForAgent
 } from '../../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
-import { startCodexHooks } from '../../codex/hooks/reconciliation/codex-hook-reconcile'
 import {
+  resumeCodexHooksIfDeferred,
+  startCodexHooks
+} from '../../codex/hooks/reconciliation/codex-hook-reconcile'
+import {
+  advanceAgentHookAdmissionIfMilestoneReached,
   ensureAgentHookBirthProof,
+  hasReachedAgentHookOnboardingMilestone,
   isHookStartupQuitting,
+  registerDeferredAgentHookStartupOwner,
   runAfterAgentHookBirthProof,
   type BirthProofStore
 } from './agent-hook-birth-proof'
@@ -19,12 +25,16 @@ import type { installManagedAgentHooks } from './managed-agent-hook-controls'
 
 type StartupHookSettings = NonNullable<Parameters<typeof installManagedAgentHooks>[0]>
 
+let pendingStartupReconcile: Promise<void> | null = null
+
+export const pendingStartupManagedAgentHooks = (): Promise<void> | null => pendingStartupReconcile
+
 export function reconcileStartupManagedAgentHooks(host: {
   getSettings: () => StartupHookSettings
   isQuitting: () => boolean
   shouldHydrateShellPath: boolean
-}): void {
-  void import('./managed-agent-hook-controls')
+}): Promise<void> {
+  const run = import('./managed-agent-hook-controls')
     .then(async ({ installManagedAgentHooks: installHooks, refreshManagedAgentHookScripts }) => {
       if (host.isQuitting()) {
         return
@@ -47,11 +57,18 @@ export function reconcileStartupManagedAgentHooks(host: {
     .catch((error: unknown) =>
       console.warn('[agent-hooks] failed to reconcile managed hooks on startup:', error)
     )
+    .finally(() => {
+      if (pendingStartupReconcile === run) {
+        pendingStartupReconcile = null
+      }
+    })
+  pendingStartupReconcile = run
+  return run
 }
 
 /** Register desktop Codex and managed agent hook passes behind any pending new-profile check. */
 export function startDesktopAgentHooks(host: {
-  store: BirthProofStore & { getSettings: () => StartupHookSettings }
+  store: Omit<BirthProofStore, 'getSettings'> & { getSettings: () => StartupHookSettings }
   providerMaintenanceReady: Promise<void>
   isPackaged: boolean
   installManagedHooks: boolean
@@ -59,6 +76,13 @@ export function startDesktopAgentHooks(host: {
   resolveCodexLaunchHome: () => string | null
 }): void {
   const birthProof = ensureAgentHookBirthProof(host.store)
+  if (
+    !birthProof &&
+    readAgentHookAdmissionPhase(host.store.getSettings()) === 'waiting' &&
+    hasReachedAgentHookOnboardingMilestone(host.store.getOnboarding?.())
+  ) {
+    void advanceAgentHookAdmissionIfMilestoneReached(host.store)
+  }
   const pathReady = host.isPackaged ? hydrateAgentCliShellPath() : Promise.resolve()
   const isCodexEnabled = () => {
     const settings = host.store.getSettings()
@@ -77,13 +101,25 @@ export function startDesktopAgentHooks(host: {
       : isCodexEnabled,
     resolveLaunchHome: host.resolveCodexLaunchHome
   })
+  registerDeferredAgentHookStartupOwner(host.store, 'codex', () => {
+    void resumeCodexHooksIfDeferred()
+  })
   if (host.installManagedHooks) {
-    runAfterAgentHookBirthProof(birthProof, () =>
-      reconcileStartupManagedAgentHooks({
+    const startManaged = (checkQuit: () => boolean): void => {
+      void reconcileStartupManagedAgentHooks({
         getSettings: () => host.store.getSettings(),
-        isQuitting: birthProof ? () => isHookStartupQuitting(host.store) : host.isQuitting,
+        isQuitting: checkQuit,
         shouldHydrateShellPath: host.isPackaged
       })
-    )
+    }
+    runAfterAgentHookBirthProof(birthProof, () => {
+      if (readAgentHookAdmissionPhase(host.store.getSettings()) === 'waiting') {
+        registerDeferredAgentHookStartupOwner(host.store, 'managed-startup', () =>
+          startManaged(() => isHookStartupQuitting(host.store) || host.isQuitting())
+        )
+        return
+      }
+      startManaged(birthProof ? () => isHookStartupQuitting(host.store) : host.isQuitting)
+    })
   }
 }

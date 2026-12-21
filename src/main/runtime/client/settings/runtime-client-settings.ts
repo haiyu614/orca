@@ -1,5 +1,4 @@
 import { publishedLegacyChatPermissionMode } from '../../../../shared/agent-launch/permissions/agent-chat-permission-mode'
-import { getAppEnvironment } from '../../../../shared/app-lifecycle/app-environment'
 import { ORCA_CLOUD_TEAM_POLICY_FLAGS } from '../../../../shared/orca-profiles/orca-cloud-team-policy'
 import { SharingUnavailableOnHostError } from '../../../../shared/remote-runtime/host-status/sharing-unavailable-on-host'
 import { isTeamFeatureBlocked } from '../../../orca-profiles/cloud-auth/active-team-capabilities'
@@ -21,9 +20,6 @@ import { projectChatPreferences } from '../../agent-session/launch/runtime-nativ
 import { normalizeDesktopTerminalScrollbackRows } from '../../../../shared/terminal/replay/terminal-scrollback-policy'
 import { TERMINAL_DEFAULT_WORD_SEPARATOR } from '../../../../shared/terminal/input/terminal-word-separator'
 import type { TerminalQuickCommand } from '../../../../shared/terminal/quick-commands/terminal-quick-command-types'
-import { recordManagedHookInstallFailure } from '../../../agent-hooks/installation/install-telemetry'
-import { isWslHostOrcadProcess } from '../../../wsl/filesystem/wsl-guest-windows-drive-path'
-import { isAgentStatusHooksEnabledForAgent } from '../../../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
 import { hermesLaunchNeedsPlugin } from '../../../hermes/hermes-arguments-profile'
 import type { RuntimeStore } from '../../construction/runtime-store-contract'
 import { normalizePRAutoRefreshCadence } from '../../../../shared/source-control/hosted-review/review-refresh-policy'
@@ -192,7 +188,13 @@ export class RuntimeClientSettingsController {
     )
     const settings = this.store.getSettings()
     trackAutomaticAccountSwitchingSettingUpdate(beforeSettings, settings, updates)
-    await hookReconcile.reconcileAgentView(beforeSettings, settings, updates, this.store)
+    await hookReconcile.reconcileAgentView(
+      beforeSettings,
+      settings,
+      updates,
+      this.store,
+      this.isHeadless()
+    )
     // Nesting or workspaceDir changes move the worktree roots the base-directory watcher follows.
     if (runtimeClientSettingsUpdateMovesWorktreeRoots(updates)) {
       this.notifyReposChanged?.()
@@ -303,23 +305,13 @@ export class RuntimeClientSettingsController {
   private reconcileManagedAgentHooks({ hermesOnly = false } = {}): Promise<void> {
     const generation = hermesOnly ? this.reconciliationGeneration : ++this.reconciliationGeneration
     const run = async () => {
-      const settings = this.store?.getSettings()
-      if (generation !== this.reconciliationGeneration || !settings) {
+      if (generation !== this.reconciliationGeneration) {
         return
       }
-      const { applyAgentStatusHooksEnabled } =
-        await import('../../../agent-hooks/installation/managed-agent-hook-controls')
-      await applyAgentStatusHooksEnabled(settings.agentStatusHooksEnabled !== false, settings, {
-        agents: hermesOnly ? ['hermes'] : undefined,
-        // R42, COMPAT(wsl-bridge): the bridge's panes in this distro share these entries; drop at D4.
-        keepSharedEntries: isWslHostOrcadProcess(),
-        shouldHydrateShellPath: getAppEnvironment().isPackaged(),
-        onInstallError: recordManagedHookInstallFailure,
-        shouldContinue: (agent) => {
-          const current = this.store?.getSettings()
-          return current !== undefined && isAgentStatusHooksEnabledForAgent(current, agent)
-        }
-      })
+      await hookReconcile.applyRuntimeManagedHooksReconcile(
+        () => this.store?.getSettings(),
+        hermesOnly
+      )
     }
     const reconciliation = this.reconciliationTail.then(() => hookReconcile.runAfterBirthProof(run))
     this.reconciliationTail = reconciliation.catch(() => {})

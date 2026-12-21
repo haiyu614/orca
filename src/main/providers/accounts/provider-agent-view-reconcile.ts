@@ -1,6 +1,10 @@
+import { readAgentHookAdmissionPhase } from '../../../shared/agent-hook-listener/configuration/agent-hook-consent'
 import { isAgentStatusHooksEnabledForAgent } from '../../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
 import type { GlobalSettings } from '../../../shared/settings/global-settings-types'
-import { isHookStartupQuitting } from '../../agent-hooks/installation/agent-hook-birth-proof'
+import {
+  isHookStartupQuitting,
+  registerDeferredAgentHookStartupOwner
+} from '../../agent-hooks/installation/agent-hook-birth-proof'
 import type { ClaudeAgentViewService } from '../../claude/agent-view/agent-view-service'
 import type { Store } from '../../persistence/loading-store/store'
 
@@ -10,9 +14,19 @@ export function createAgentViewReconciler(
   agentView: ClaudeAgentViewService
 ): (proof: Promise<void> | null, settings?: GlobalSettings) => void {
   let deferredProof: Promise<void> | null = null
+  const run = (latest: GlobalSettings): void => {
+    if (readAgentHookAdmissionPhase(latest) === 'waiting') {
+      registerDeferredAgentHookStartupOwner(store, 'claude-agent-view', () => {
+        if (!isHookStartupQuitting(store)) {
+          void agentView.reconcile(store.getSettings())
+        }
+      })
+    }
+    void agentView.reconcile(latest)
+  }
   return (proof, settings = store.getSettings()) => {
     if (!proof) {
-      void agentView.reconcile(settings)
+      run(settings)
       return
     }
     if (deferredProof === proof) {
@@ -29,7 +43,7 @@ export function createAgentViewReconciler(
         latest.claudeSubagentNavigationEnabled === false ||
         !isAgentStatusHooksEnabledForAgent(latest, 'claude')
       ) {
-        void agentView.reconcile(latest)
+        run(latest)
       }
     })
   }

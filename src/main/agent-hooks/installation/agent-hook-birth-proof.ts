@@ -1,8 +1,10 @@
 import {
   AGENT_HOOK_BIRTH_ADMISSION,
-  AGENT_HOOK_CONSENT_ACTIVE,
-  type AgentHookAdmission
+  readAgentHookAdmissionPhase,
+  type AgentHookAdmission,
+  type AgentHookConsentGlobalSettings
 } from '../../../shared/agent-hook-listener/configuration/agent-hook-consent'
+import type { OnboardingState } from '../../../shared/onboarding/onboarding-state-types'
 import { isHostShuttingDown } from '../../startup/quit/host-shutdown-state'
 import { quitTeardownStartGate } from '../../startup/quit/quit-teardown-start-gate'
 import type {
@@ -41,13 +43,106 @@ function trackAgentHookBirthProof(proof: Promise<void>): Promise<void> {
   return tracked
 }
 
+export type AgentHookOnboardingMilestone = Pick<OnboardingState, 'lastCompletedStep' | 'closedAt'>
+
 export type BirthProofStore = {
   profileBornThisLoad: boolean
   isWritesFrozen?: () => boolean
+  getSettings?: () => AgentHookConsentGlobalSettings
+  getOnboarding?: () => AgentHookOnboardingMilestone
   updateSettingsAndFlush: (
     updates: { agentHookAdmission: AgentHookAdmission },
     options?: { shouldUpdate?: (current: { agentHookAdmission?: AgentHookAdmission }) => boolean }
   ) => Promise<unknown>
+}
+
+export type AdmissionMilestoneStore = Pick<
+  BirthProofStore,
+  'isWritesFrozen' | 'updateSettingsAndFlush'
+> & {
+  getSettings: () => AgentHookConsentGlobalSettings
+  getOnboarding?: () => AgentHookOnboardingMilestone
+}
+
+export const hasReachedAgentHookOnboardingMilestone = (
+  onboarding: AgentHookOnboardingMilestone | null | undefined
+): boolean =>
+  Boolean(
+    onboarding &&
+    ((typeof onboarding.lastCompletedStep === 'number' && onboarding.lastCompletedStep >= 1) ||
+      onboarding.closedAt !== null)
+  )
+
+const deferredStartupOwners = new WeakMap<object, Map<string, () => void>>()
+const admissionAdvanceChains = new WeakMap<object, Promise<void>>()
+
+export function registerDeferredAgentHookStartupOwner(
+  store: object,
+  ownerId: string,
+  resume: () => void
+): void {
+  const owners = deferredStartupOwners.get(store) ?? new Map<string, () => void>()
+  owners.set(ownerId, resume)
+  deferredStartupOwners.set(store, owners)
+}
+
+function resumeDeferredAgentHookStartupOwners(store: object): void {
+  const owners = deferredStartupOwners.get(store)
+  if (!owners?.size) {
+    return
+  }
+  const callbacks = [...owners.values()]
+  owners.clear()
+  for (const resume of callbacks) {
+    try {
+      resume()
+    } catch (error) {
+      console.warn('[agent-hooks] deferred startup owner failed:', error)
+    }
+  }
+}
+
+export function advanceAgentHookAdmissionIfMilestoneReached(
+  store: AdmissionMilestoneStore,
+  onboarding?: AgentHookOnboardingMilestone,
+  options: { skipPendingProofWait?: boolean } = {}
+): Promise<boolean> {
+  const prior = admissionAdvanceChains.get(store) ?? Promise.resolve()
+  const next = prior.then(async (): Promise<boolean> => {
+    if (!options.skipPendingProofWait && pendingProof) {
+      await pendingProof
+    }
+    if (
+      isHookStartupQuitting(store) ||
+      readAgentHookAdmissionPhase(store.getSettings()) !== 'waiting' ||
+      (!hasReachedAgentHookOnboardingMilestone(store.getOnboarding?.()) &&
+        !hasReachedAgentHookOnboardingMilestone(onboarding))
+    ) {
+      return false
+    }
+    try {
+      await store.updateSettingsAndFlush(
+        { agentHookAdmission: { version: 3, phase: 'awaiting_launch' } },
+        { shouldUpdate: (current) => readAgentHookAdmissionPhase(current) === 'waiting' }
+      )
+    } catch (error) {
+      console.warn('[agent-hooks] failed to advance admission phase:', error)
+      return false
+    }
+    if (readAgentHookAdmissionPhase(store.getSettings()) !== 'awaiting_launch') {
+      return false
+    }
+    resumeDeferredAgentHookStartupOwners(store)
+    return true
+  })
+  admissionAdvanceChains.set(
+    store,
+    next.then(
+      () => undefined,
+      () => undefined
+    )
+  )
+  return next
 }
 
 export type BirthProofAdoptOptions = { signal: AbortSignal; timeoutMs: number }
@@ -111,7 +206,7 @@ export function startAgentHookBirthProof(
   options: BirthProofOptions = {}
 ): Promise<void> | null {
   if (
-    !(options.active ?? AGENT_HOOK_CONSENT_ACTIVE) ||
+    options.active === false ||
     (options.isServeMode ?? process.argv.includes('--serve')) ||
     !store.profileBornThisLoad ||
     (options.rootTrace ?? orcaRootTraceAtEntry()) !== 'absent'
@@ -140,10 +235,25 @@ export function startAgentHookBirthProof(
     ).then(async (footprint) => {
       console.log(`[agent-hooks] new-profile check: existing hooks ${footprint}`)
       if (footprint === 'absent' && !isHookStartupQuitting(store)) {
+        const milestoneReached = hasReachedAgentHookOnboardingMilestone(store.getOnboarding?.())
+        const initialAdmission: AgentHookAdmission = milestoneReached
+          ? { version: 3, phase: 'awaiting_launch' }
+          : AGENT_HOOK_BIRTH_ADMISSION
         await store.updateSettingsAndFlush(
-          { agentHookAdmission: AGENT_HOOK_BIRTH_ADMISSION },
+          { agentHookAdmission: initialAdmission },
           { shouldUpdate: (current) => current.agentHookAdmission === undefined }
         )
+        if (
+          !milestoneReached &&
+          store.getSettings &&
+          hasReachedAgentHookOnboardingMilestone(store.getOnboarding?.())
+        ) {
+          await advanceAgentHookAdmissionIfMilestoneReached(
+            store as AdmissionMilestoneStore,
+            undefined,
+            { skipPendingProofWait: true }
+          )
+        }
       }
     })
   )

@@ -36,6 +36,8 @@ let convertRequested = false
 let realHomeLaunchRequested = false
 // Until its file pass, a run may still settle on a Codex an install or upgrade has since moved.
 let findingCodexAnswer = false
+// Set when startup reached first paint while hooks were still waiting on onboarding.
+let startupDeferred = false
 
 // Leave room in the launch's 3s budget to write stopgap approvals.
 const ANSWER_WAIT_MS = 500
@@ -67,6 +69,7 @@ export function startCodexHooks({
 }): void {
   const pathReady = hydrating.catch(() => {})
   config = appConfig
+  startupDeferred = false
   const released = Promise.withResolvers<void>()
   releaseStartup = released.resolve
   const ready = Promise.all([
@@ -80,14 +83,28 @@ export function startCodexHooks({
   }
   // Warm the hash cache before the first managed launch once enabled.
   void ready.then(() => {
-    if (config === appConfig && appConfig.isEnabled()) {
+    if (config !== appConfig) {
+      return undefined
+    }
+    if (appConfig.isEnabled()) {
       ensureCodexHookHashLookupReady()
       return resolveCodexHookAnswer()
     }
+    startupDeferred = true
     return undefined
   })
   // Early launches must join this run and wait for PATH hydration.
   void reconcileAfter(ready, { convertOlderForms: true })
+}
+
+/** Resume startup lookup and reconciliation once when startup passed first paint while waiting. */
+export function resumeCodexHooksIfDeferred(): Promise<void> {
+  if (!startupDeferred || !config?.isEnabled()) {
+    return Promise.resolve()
+  }
+  startupDeferred = false
+  ensureCodexHookHashLookupReady()
+  return reconcileCodexHooks({ convertOlderForms: true })
 }
 
 /** Concurrent calls request another pass; reconciliation failures are logged. */
@@ -230,6 +247,7 @@ export const _internals = {
     convertRequested = false
     realHomeLaunchRequested = false
     findingCodexAnswer = false
+    startupDeferred = false
   },
   async settledForTesting(): Promise<void> {
     while (running) {

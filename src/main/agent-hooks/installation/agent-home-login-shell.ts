@@ -81,6 +81,77 @@ export async function resolveLoginShellKiroHome(
   return (await readLoginShellAgentHome('KIRO_HOME', signal)) ?? defaultAgentHome(home, '.kiro')
 }
 
+import {
+  isAgentHookWriteAllowed,
+  readAgentHookAdmissionPhase,
+  type AgentHookWriteSettings
+} from '../../../shared/agent-hook-listener/configuration/agent-hook-consent'
+
+const AGENT_HOME_ENV_BY_AGENT: Readonly<Record<string, AgentHomeEnvName>> = {
+  grok: 'GROK_HOME',
+  kiro: 'KIRO_HOME'
+}
+const adoptedHomesByEnv = new WeakMap<NodeJS.ProcessEnv, Map<AgentHomeEnvName, Promise<void>>>()
+
+function envAdoptionCache(env: NodeJS.ProcessEnv): Map<AgentHomeEnvName, Promise<void>> {
+  const cache = adoptedHomesByEnv.get(env) ?? new Map<AgentHomeEnvName, Promise<void>>()
+  adoptedHomesByEnv.set(env, cache)
+  return cache
+}
+
+/** Resolve missing Grok/Kiro login-shell homes once per process for eligible native v3 work. */
+export async function ensureLoginShellAgentHomesAdopted(
+  agents?: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  readHome: (name: AgentHomeEnvName) => Promise<string | null> = readLoginShellAgentHome
+): Promise<void> {
+  if (process.platform === 'win32') {
+    return
+  }
+  const names: AgentHomeEnvName[] = agents
+    ? [
+        ...new Set(
+          agents
+            .map((a) => AGENT_HOME_ENV_BY_AGENT[a])
+            .filter((n): n is AgentHomeEnvName => Boolean(n))
+        )
+      ]
+    : ['GROK_HOME', 'KIRO_HOME']
+  const cache = envAdoptionCache(env)
+  await Promise.all(
+    names
+      .filter((name) => !env[name])
+      .map((name) => {
+        const pending =
+          cache.get(name) ??
+          readHome(name)
+            .then((value) => {
+              if (value && !env[name]) {
+                env[name] = value
+              }
+            })
+            .catch(() => undefined)
+        cache.set(name, pending)
+        return pending
+      })
+  )
+}
+
+export async function ensureV3LoginShellAgentHomesAdopted(
+  settings: AgentHookWriteSettings,
+  agents: readonly string[]
+): Promise<void> {
+  if (readAgentHookAdmissionPhase(settings) === null) {
+    return
+  }
+  const eligible = agents.filter(
+    (agent) => (agent === 'grok' || agent === 'kiro') && isAgentHookWriteAllowed(settings, agent)
+  )
+  if (eligible.length > 0) {
+    await ensureLoginShellAgentHomesAdopted(eligible)
+  }
+}
+
 /** SSH hosts may lack profile-only agent homes; adopt them before installers choose paths. */
 export async function adoptLoginShellAgentHomes(
   env: NodeJS.ProcessEnv = process.env
@@ -178,9 +249,14 @@ export async function adoptLoginShellAgentHomesForBirthProof(
         }
         if (probe.status === 'set' && !env[name]) {
           env[name] = probe.value
+          envAdoptionCache(env).set(name, Promise.resolve())
           return true
         }
-        return probe.status === 'unset' || Boolean(env[name])
+        if (probe.status === 'unset') {
+          envAdoptionCache(env).set(name, Promise.resolve())
+          return true
+        }
+        return Boolean(env[name])
       })
   )
   return !signal?.aborted && results.every(Boolean)

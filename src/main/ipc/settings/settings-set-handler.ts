@@ -27,6 +27,10 @@ import { resolveAiVaultSearchSettings } from '../../../shared/ai-vault/search/ai
 import { normalizeGiteaApiBaseUrlSetting } from '../../../shared/source-control/gitea-settings'
 import { normalizeDefaultWorktreeHostId } from '../../../shared/execution-host/default-worktree-host'
 import { applySettingsUpdateSideEffects } from './settings-update-side-effects'
+import {
+  dispatchSettingsModeSwitchHookInstalls,
+  type SettingsModeSwitchHookResult
+} from '../../agent-hooks/installation/settings-mode-switch-hook-install'
 
 export async function handleSettingsSet(
   store: Store,
@@ -38,6 +42,7 @@ export async function handleSettingsSet(
   sanitizedArgs: Partial<GlobalSettings>
   before: GlobalSettings
   result: GlobalSettings
+  modeSwitchInstall?: Promise<SettingsModeSwitchHookResult>
 }> {
   const sanitizedArgs = sanitizeRendererSettingsUpdate(args)
   // Generic settings writers cannot change the server preference owned by Advanced controls.
@@ -199,6 +204,14 @@ export async function handleSettingsSet(
   if (args.theme) {
     nativeTheme.themeSource = store.getSettings().theme
   }
+  // Capture Chat->CLI transitions synchronously after save; never block IPC on file I/O.
+  const modeSwitchInstall = dispatchSettingsModeSwitchHookInstalls({
+    store,
+    before,
+    after: result,
+    patch: sanitizedArgs,
+    originWebContentsId: event.sender.id
+  })
   // Enter side effects synchronously after persisting so proxy request barriers activate before yielding.
   await applySettingsUpdateSideEffects({
     store,
@@ -206,5 +219,10 @@ export async function handleSettingsSet(
     before,
     result
   })
-  return { sanitizedArgs, before, result }
+  return {
+    sanitizedArgs,
+    before,
+    result,
+    ...(modeSwitchInstall ? { modeSwitchInstall } : {})
+  }
 }
